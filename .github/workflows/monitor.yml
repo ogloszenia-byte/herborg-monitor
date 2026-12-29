@@ -1,32 +1,41 @@
 # Zewnetrzny monitor serwera HERBORG (zastepuje obserwator-health z komputera BIURO, wylaczony 12.11.2026).
-# Co 5 min (GitHub potrafi opozniac harmonogram o 5-20 min) sprawdza adresy z ZEWNATRZ serwera.
+# Co ok. 5 min sprawdza adresy z ZEWNATRZ serwera.
 # Awaria = 3 nieudane proby w odstepie 30 s. Alarm = OTWARTE zgloszenie (issue) z etykieta "awaria"
 # -> GitHub wysyla mail wlascicielowi. Powrot = komentarz + zamkniecie zgloszenia (drugi mail).
 # Przebieg NIE jest czerwony przy kazdej awarii (spam co 5 min) - czerwony tylko przy otwarciu alarmu.
+#
+# 29.12.2026: LANCUCH zamiast samego harmonogramu. Cron "*/5" GitHub uruchamial realnie co ok. 7 h
+# (mediana 6,9 h, najdluzsza przerwa 26,3 h; 100 przebiegow 26.11-29.12). Teraz kazdy przebieg na koncu zamawia
+# nastepny, a ten czeka 5 min na zegarze srodowiska "odstep" (Settings -> Environments), nie zajmujac maszyny.
+# Cron zostal tylko po to, zeby wznowic lancuch, gdyby sie urwal.
 name: monitor
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "7,37 * * * *"
   workflow_dispatch:
     inputs:
       test_awarii:
         description: "Symuluj awarie (test alarmu)"
         type: boolean
         default: false
+      lancuch:
+        description: "Kolejne ogniwo: odczekaj 5 min przed sprawdzeniem (ustawia automat)"
+        type: boolean
+        default: false
 
 permissions:
   issues: write
   contents: read
-
-concurrency:
-  group: monitor
-  cancel-in-progress: false
+  actions: write
 
 jobs:
   sprawdz:
     runs-on: ubuntu-latest
     timeout-minutes: 6
+    environment:
+      name: ${{ inputs.lancuch && 'odstep' || 'od-razu' }}
+      deployment: false
     steps:
       - name: Sprawdz adresy
         id: spr
@@ -85,3 +94,23 @@ jobs:
             gh issue comment "$otwarte" --body "Wszystko znowu odpowiada ($teraz czasu PL). Sprawdz, czy alerty z serwera doszly za okres ciszy."
             gh issue close "$otwarte"
           fi
+
+      - name: Zamow nastepne sprawdzenie
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -u
+          # Bezpiecznik: bez zegara lancuch krecilby sie bez przerwy, wiec wtedy NIE zamawiamy (zostaje cron).
+          zegar=$(gh api "repos/$GH_REPO/environments/odstep" --jq '[.protection_rules[]? | select(.type=="wait_timer") | .wait_timer] | first // 0' 2>/dev/null || echo 0)
+          case "$zegar" in ''|*[!0-9]*) zegar=0;; esac
+          if [ "$zegar" -lt 5 ]; then echo "::warning::Srodowisko odstep nie ma zegara min. 5 min - lancuch zatrzymany, zostaje cron."; exit 0; fi
+          # Jeden lancuch naraz: jesli nastepne ogniwo juz czeka, nie zamawiaj drugiego.
+          czeka=$(gh run list --workflow monitor.yml --limit 30 --json databaseId,status --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID) | select(.status==\"waiting\" or .status==\"queued\" or .status==\"pending\" or .status==\"requested\")] | length" || echo 0)
+          if [ "${czeka:-0}" -gt 0 ]; then echo "Nastepne sprawdzenie juz czeka ($czeka) - nie zamawiam drugiego."; exit 0; fi
+          for proba in 1 2 3; do
+            if gh workflow run monitor.yml -f lancuch=true; then echo "Zamowiono nastepne sprawdzenie za $zegar min."; exit 0; fi
+            sleep 10
+          done
+          echo "::warning::Nie udalo sie zamowic nastepnego sprawdzenia - wznowi je cron."
