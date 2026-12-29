@@ -32,7 +32,7 @@ permissions:
 jobs:
   sprawdz:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 10  # pelna awaria: 3 adresy x 3 proby = ok. 5 min 15 s samych prob, przy limicie 6 min alarm mogl nie zdazyc
     environment:
       name: ${{ inputs.lancuch && 'odstep' || 'od-razu' }}
       deployment: false
